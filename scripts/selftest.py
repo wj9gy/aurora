@@ -6305,13 +6305,26 @@ def main():
 
     # 出处不写也能收，但不能凭空编一个：note 为空、文件与指纹仍在
     write(cards_dir / "乙.md", json.dumps(dict(card_base, id="乙", allowed_paths=["src/page.py"])))
-    dry = run(inbox, "intake", "--file", "cards/乙.md", "--dry-run",
-              env={"AURORA_CREW_HOME": str(crew_home)})
-    after_dry = json.loads((inbox / ".aurora" / "tasks.json").read_text(encoding="utf-8"))
+    dry_env = {"AURORA_CREW_HOME": str(crew_home), "AURORA_VESSEL": ""}
+    empty_inbox = Path(tmp) / "intake-preview-empty"
+    _git_init(empty_inbox)
+    write(empty_inbox / "乙.md", (cards_dir / "乙.md").read_text(encoding="utf-8"))
+    dry_empty = run(empty_inbox, "intake", "--file", "乙.md", "--dry-run", env=dry_env)
     total += 1; passed += test(
-        "--dry-run 只说收不收，一张都不入库（⛔ 别把预览当收讫）",
-        dry.returncode == 0 and "DRY 收 乙" in dry.stdout
-        and [item["id"] for item in after_dry["tasks"]] == ["甲", "继承"],
+        "intake --dry-run 在空仓打印预览且不建库",
+        dry_empty.returncode == 0 and "DRY 收 乙" in dry_empty.stdout
+        and not (empty_inbox / ".aurora").exists(),
+    )
+
+    intake_store = inbox / ".aurora"
+    before_dry = {path: path.read_bytes() for path in intake_store.rglob("*") if path.is_file()}
+    previews = [run(inbox, "intake", "--file", "cards/乙.md", "--dry-run", env=dry_env)
+                for _ in range(2)]
+    after_dry = {path: path.read_bytes() for path in intake_store.rglob("*") if path.is_file()}
+    total += 1; passed += test(
+        "intake --dry-run 重复预览不写任务与船名分配池",
+        all(preview.returncode == 0 and "DRY 收 乙" in preview.stdout for preview in previews)
+        and before_dry == after_dry,
     )
 
     # id 撞了不覆盖：pending 才谈得上 --force，跑过的卡连 --force 也不许替

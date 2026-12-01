@@ -1522,7 +1522,8 @@ def intake(repo, paths, force=False, dry=False, no_chain=False):
             chain, _root = chain_for(card)
             if chain:
                 card["skills"] = chain
-        card["vessel"] = allocate_vessel(repo, card)
+        if not dry:
+            card["vessel"] = allocate_vessel(repo, card)
         card["origin"] = {
             "file": str(path.relative_to(repo)) if str(path).startswith(str(repo)) else str(path),
             "note": note,
