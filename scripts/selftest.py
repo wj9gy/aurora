@@ -7052,6 +7052,16 @@ def main():
             and bogus.returncode != 0 and "找不到" in bogus.stdout,
         )
 
+    if segment_enabled("parallel") or segment_enabled("host") or segment_enabled("crew"):
+        # 船员配置放在临时目录，供收卡和技能连锁用例共用。
+        crew_home = repo / "crew-home"
+        crew_home.mkdir(parents=True, exist_ok=True)
+        write(crew_home / "crew.json", json.dumps({
+            "version": 1,
+            "sailor": {"command": "/bin/echo sailor"},
+            "captain": {"command": "/bin/echo captain"},
+        }))
+
     if segment_enabled("parallel") or segment_enabled("host"):
         # 宿主席的收卡用例也需要已有两张待发卡的隔离仓库。
         inbox = repo / "inbox-repo"
@@ -7060,14 +7070,6 @@ def main():
         write(inbox / "src" / "seed.py", "x = 1\n")
         git(inbox, "add", "-A")
         git(inbox, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "dirs")
-        # 船员：本机全局那份放临时目录，⛔ 不碰真 ~/.config/aurora
-        crew_home = repo / "crew-home"
-        crew_home.mkdir(parents=True, exist_ok=True)
-        write(crew_home / "crew.json", json.dumps({
-            "version": 1,
-            "sailor": {"command": "/bin/echo sailor"},
-            "captain": {"command": "/bin/echo captain"},
-        }))
         cards_dir = inbox / "cards"
         cards_dir.mkdir(parents=True, exist_ok=True)
         write(cards_dir / "甲.md",
