@@ -864,7 +864,7 @@ def _mutate(root, improvement_id, event_type, actor, payload):
     _validate_json_value(payload)
     paths = _store_paths(root)
     with _write_lock(paths):
-        events, candidates, history, head_hash, loaded_count, _anchor = _load(paths)
+        events, candidates, history, head_hash, loaded_count, anchor = _load(paths)
         event = {
             "event_seq": len(events) + 1,
             "prev_hash": head_hash,
@@ -894,6 +894,10 @@ def _mutate(root, improvement_id, event_type, actor, payload):
         # Check the exact record before touching any of the three ledger files.
         _validate_json_value(projection)
         _ensure_size(projection)
+        if anchor is None:
+            # _load only permits a missing anchor on an empty store. Save its
+            # starting point so a fully written first event can be replayed.
+            _write_head(paths, 0, ZERO_HASH)
         _repair_projection(paths, history, loaded_count)
         _append_jsonl(paths["events"], event)
         _append_jsonl(paths["candidates"], projection)
@@ -1583,6 +1587,36 @@ def _self_test():
         with _raises(ImprovementError, "hard-linked"):
             observe(root=root, **_base_candidate("imp-hardlink-001"))
         assert upstream.read_bytes() == b""
+
+    with tempfile.TemporaryDirectory(prefix="aurora-improvement-initial-head-") as tmp:
+        from unittest.mock import patch
+
+        root = Path(tmp)
+        improvement_id = "imp-initial-head"
+        candidate = _base_candidate(improvement_id)
+        paths = _store_paths(root)
+        with _raises(ImprovementError, "evidence must not be empty"):
+            observe(root=root, **dict(candidate, evidence=[]))
+        assert not paths["head"].exists()
+
+        write_head = _write_head
+
+        def fail_final_head(paths, event_count, head_hash):
+            if event_count == 1:
+                raise ImprovementError("simulated first head update failure")
+            return write_head(paths, event_count, head_hash)
+
+        with patch(__name__ + "._write_head", side_effect=fail_final_head):
+            with _raises(ImprovementError, "simulated first head update failure"):
+                observe(root=root, **candidate)
+        incomplete = replay_verify(root=root)
+        assert incomplete["error"] == "ledger head anchor is incomplete"
+        assert incomplete["head_anchor_event_count"] == 0
+        assert get(improvement_id, root=root)["state"] == "observed"
+        recovered = reproduce(improvement_id, ["recovery proof"], "agent-b", root=root)
+        assert recovered["state"] == "reproduced"
+        assert replay_verify(root=root)["ok"] is True
+        checks.append("initial_head_update_can_be_recovered")
 
     with tempfile.TemporaryDirectory(prefix="aurora-improvement-truncate-") as tmp:
         root = Path(tmp)
