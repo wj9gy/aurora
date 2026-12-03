@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -479,6 +480,20 @@ def indexed_cards(path):
         return {}
     return {str(item["id"]): item for item in read_json(path).get("tasks") or []
             if isinstance(item, dict) and item.get("id")}
+
+
+@contextlib.contextmanager
+def _task_index_lock(repo):
+    # intake、init 和提交后的索引同步锁同一份独立文件，避免原子替换丢掉另一方的更新。
+    try:
+        handle = filelock.open_locked(Path(repo) / DEFAULT_STORE / "tasks-index.lock")
+    except filelock.LockBusy as exc:
+        raise AuroraError("任务索引暂时无法锁定",
+                          fix="等当前索引写入完成后重试", code=EXIT_LOCKED) from exc
+    try:
+        yield
+    finally:
+        filelock.release(handle)
 
 
 def load_all_cards(repo, source=None):
@@ -1184,8 +1199,22 @@ def preserve_execution_overrides(record, task, prior, previous_declaration, *, e
             record[field] = prior[field]
 
 
+def _notify_saved_task(repo, record, prior):
+    # 所有状态变化入广播账；阻塞／终态才发系统强提醒。
+    state = record["state"]
+    evidence = record.get("evidence")
+    reason = evidence.get("reason") if isinstance(evidence, dict) else None
+    try:
+        changed = state != prior.get("state") or (
+            isinstance(evidence, dict) and reason != (prior.get("evidence") or {}).get("reason"))
+        strait_notify(repo, record, state, reason=reason,
+                      event="state_change" if changed else "state_refresh")
+    except Exception:
+        pass
+
+
 def save_task(repo, task, state, evidence=None, worktree=None, branch=None, clear_worktree=False,
-              *, previous_declaration=None):
+              *, previous_declaration=None, deferred_notifications=None):
     directory = task_dir(repo, task["id"])
     directory.mkdir(parents=True, exist_ok=True)
     # ⛔ **盘上 per-task 是真源，索引只补缺**（2026-11-28 实测）：
@@ -1247,17 +1276,10 @@ def save_task(repo, task, state, evidence=None, worktree=None, branch=None, clea
             )
         except Exception as exc:
             log(directory, "exit event failed: %s" % exc)
-    # 所有状态变化入广播账；阻塞／终态才发系统强提醒。
-    try:
-        changed = state != prior.get("state") or (
-            isinstance(record.get("evidence"), dict)
-            and (record.get("evidence") or {}).get("reason")
-            != (prior.get("evidence") or {}).get("reason"))
-        strait_notify(repo, record, state,
-                      reason=(record.get("evidence") or {}).get("reason") if isinstance(record.get("evidence"), dict) else None,
-                      event="state_change" if changed else "state_refresh")
-    except Exception:
-        pass
+    if deferred_notifications is not None and state in STRONG_STATES:
+        deferred_notifications.append((record, prior))
+    else:
+        _notify_saved_task(repo, record, prior)
     # 终态落取件单（2026-12-01，aurora-notify-p1）：通知可能失败、GUI 可能没开，
     # 所以终态必须另有一件可取的货。⛔ 失败不阻断航次（显示层红线），但要说一声。
     if state in TERMINAL_STATES:
@@ -1290,6 +1312,23 @@ def init(repo, source, force=False):
     source_path = Path(source)
     if not source_path.is_absolute():
         source_path = repo / source_path
+    index_path = repo / DEFAULT_STORE / "tasks.json"
+    # 普通输入先校验；用索引本身铺卡时，在锁内取它的最新内容。
+    tasks = None if source_path.resolve() == index_path.resolve() else _load_init_tasks(repo, source_path)
+    # 身份探测可能调用 git；只在索引锁外准备权重，锁内从持久池分配。
+    ship_weights = vessel_weights()
+    deferred_notifications = []
+    try:
+        with _task_index_lock(repo):
+            if tasks is None:
+                tasks = _load_init_tasks(repo, source_path)
+            return _init_task_index(repo, tasks, force, ship_weights, deferred_notifications)
+    finally:
+        for record, prior in deferred_notifications:
+            _notify_saved_task(repo, record, prior)
+
+
+def _load_init_tasks(repo, source_path):
     _, tasks = load_tasks(repo, str(source_path))
     # init 是显式铺卡动作：坏卡当场拒，⛔ 把 `_card_error` 藏进库。
     # 与 run 的「只拦坏卡本人」不冲突：入库要干净，运行要隔离。
@@ -1298,8 +1337,11 @@ def init(repo, source, force=False):
         raise AuroraError(
             "；".join(f"{t.get('id')}: {t['_card_error']}" for t in _invalid),
             fix="先修卡定义再 init；运行期单张坏卡不会拖死其它卡")
+    return tasks
+
+
+def _init_task_index(repo, tasks, force, ship_weights, deferred_notifications):
     store = repo / DEFAULT_STORE
-    store.mkdir(parents=True, exist_ok=True)
 
     # 已在库的卡：以**盘上** `tasks/<id>/task.json` 为准（state／evidence 的真源就在那里），
     # 索引只用来补「盘上没但索引里有」的条目。⛔ 反过来用索引当 prior，会把 state／evidence
@@ -1370,7 +1412,7 @@ def init(repo, source, force=False):
             save_task(repo, task, "pending", previous_declaration=declarations.get(task_id))
             declarations[task_id] = task
         elif task_id in fresh:
-            task["vessel"] = allocate_vessel(repo, task)
+            task["vessel"] = allocate_vessel(repo, task, weights=ship_weights)
             save_task(repo, task, "pending")
         else:
             directory = task_dir(repo, task_id)
@@ -1379,7 +1421,8 @@ def init(repo, source, force=False):
                     task["voyage_code"] = voyage_code(directory)
                 write_json(directory / "task.json", task)
             else:
-                save_task(repo, task, task.get("state") or "pending")
+                save_task(repo, task, task.get("state") or "pending",
+                          deferred_notifications=deferred_notifications)
 
     # 单卡保留其它声明，缺项才从叶卡补回；整批铺卡的索引仍按原文件替换。
     index_tasks = tasks
@@ -1391,7 +1434,8 @@ def init(repo, source, force=False):
         if not retaken:
             for card in index_tasks:
                 if not (task_dir(repo, card["id"]) / "task.json").exists():
-                    save_task(repo, dict(card), card.get("state") or "pending")
+                    save_task(repo, dict(card), card.get("state") or "pending",
+                              deferred_notifications=deferred_notifications)
     write_json(store / "tasks.json", {"tasks": index_tasks})
 
     if kept:
@@ -1498,6 +1542,12 @@ def intake(repo, paths, force=False, dry=False, no_chain=False):
          ⛔ 不等到花完一轮模型钱才说这张卡本来就不行。
       3. id 撞了不覆盖：已存在的卡只有在 pending 且给了 --force 时才替。
     """
+    ship_weights = None if dry else vessel_weights()
+    with contextlib.nullcontext() if dry else _task_index_lock(repo):
+        return _intake_task_index(repo, paths, force, dry, no_chain, ship_weights)
+
+
+def _intake_task_index(repo, paths, force, dry, no_chain, ship_weights):
     store_file = repo / DEFAULT_STORE / "tasks.json"
     try:
         declarations = indexed_cards(store_file)
@@ -1563,7 +1613,7 @@ def intake(repo, paths, force=False, dry=False, no_chain=False):
             if chain:
                 card["skills"] = chain
         if not dry:
-            card["vessel"] = allocate_vessel(repo, card)
+            card["vessel"] = allocate_vessel(repo, card, weights=ship_weights)
         card["origin"] = {
             "file": source_file,
             "note": note,
@@ -2189,7 +2239,7 @@ def _shuffle_bag(pool, last=None, weights=None, rng=None):
     return bag
 
 
-def allocate_vessel(repo, task):
+def allocate_vessel(repo, task, *, weights=None):
     """新卡建卡时从持久洗牌袋抽一条真实船名，写进 task.vessel。
 
     状态在 `.aurora/vessel-shuffle.json`，跨命令、跨重启连续；每轮精确兑现权重票额。
@@ -2197,7 +2247,8 @@ def allocate_vessel(repo, task):
     """
     if task.get("vessel") or os.environ.get("AURORA_VESSEL", "").strip():
         return task.get("vessel") or vessel_name()
-    weights = vessel_weights()
+    if weights is None:
+        weights = vessel_weights()
     pool = list(weights)
     if not pool:
         raise AuroraError("真实船号池为空", fix="检查 _VESSEL_EGGS 与 AURORA_VESSEL")
@@ -9472,21 +9523,26 @@ def _commit_entries(value):
             if isinstance(item, dict) and item.get("repo") and item.get("commit")]
 
 
+def _sync_committed_index(repo, directory, task_id, commit):
+    index_path = repo / DEFAULT_STORE / "tasks.json"
+    try:
+        with _task_index_lock(repo):
+            index = read_json(index_path)
+            for entry in index.get("tasks") or []:
+                if entry.get("id") == task_id:
+                    entry["state"] = "committed"
+                    entry["commit"] = commit
+            write_json(index_path, index)
+    except (OSError, ValueError, TypeError, AuroraError) as exc:
+        log(directory, f"index sync skipped: {exc}")
+
+
 def _finalize_external_commits(repo, directory, record_path, record, worktree, done):
     record["commits"] = done
     record["commit"] = ",".join(str(item["commit"]) for item in done)
     _write_delivery_state(record_path, record, done, "not_applicable", external_repo=True)
     save_task(repo, record, "committed", worktree=str(worktree), branch=record.get("branch"))
-    try:
-        index_path = repo / DEFAULT_STORE / "tasks.json"
-        index = read_json(index_path)
-        for entry in index.get("tasks") or []:
-            if entry.get("id") == record["id"]:
-                entry["state"] = "committed"
-                entry["commit"] = record["commit"]
-        write_json(index_path, index)
-    except (OSError, ValueError, TypeError) as exc:
-        log(directory, f"index sync skipped: {exc}")
+    _sync_committed_index(repo, directory, record["id"], record["commit"])
     section("入港", "commit")
     print("%s：已提交 %d 个目标仓（%s）  [committed]"
           % (record["id"], len(done), record["commit"]))
@@ -9632,18 +9688,7 @@ def commit_task(repo, task_id, message=None, land=None):
     short = (run_git(commit_root, "rev-parse", "--short", "HEAD").stdout or "").strip()
     record["commit"] = short
     save_task(repo, record, "committed", worktree=str(worktree), branch=record.get("branch"))
-    # 索引同步：以前只改 task.json，`.aurora/tasks.json` 里那张卡停在上一个状态，
-    # 人只能两份文件手改对齐（2026-11-27 六张卡全这么过来的）。
-    try:
-        index_path = repo / DEFAULT_STORE / "tasks.json"
-        index = read_json(index_path)
-        for entry in index.get("tasks") or []:
-            if entry.get("id") == task_id:
-                entry["state"] = "committed"
-                entry["commit"] = short
-        write_json(index_path, index)
-    except (OSError, ValueError, TypeError) as exc:
-        log(directory, f"index sync skipped: {exc}")
+    _sync_committed_index(repo, directory, task_id, short)
     head = commit.stdout.strip().splitlines()[0] if commit.stdout.strip() else "ok"
     log(directory, f"committed {short or head}")
     section("入港", "commit")

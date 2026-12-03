@@ -312,6 +312,97 @@ def _pending_replacement_probe(repo, entry, template, crew_home):
     return json.loads(leaf.read_text()).get("fix_command") == "/bin/echo manual"
 
 
+def _intake_index_race_probe(repo, template, same_id, aurora_script=AURORA):
+    repo.mkdir()
+    for name, task_id in (("a", "a"), ("b", "a" if same_id else "b")):
+        card = dict(template, id=task_id, name=name, implement_command="echo " + name)
+        write(repo / (name + ".json"), json.dumps(card))
+    # 甲在写叶卡前或发布索引前暂停。乙用非阻塞探针观测真实锁，然后正常等待。
+    # 没有索引锁的版本会让乙先完成，从而稳定复现同 ID 覆盖和异 ID 索引丢项。
+    child = """
+import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import aurora
+repo, name, same_id = Path(sys.argv[2]), sys.argv[3], sys.argv[4] == "same"
+def park():
+    (repo / "a-ready").touch()
+    deadline = time.monotonic() + 10
+    while not (repo / "a-release").exists():
+        if time.monotonic() >= deadline:
+            raise RuntimeError("intake fixture did not release the first writer")
+        time.sleep(0.01)
+if name == "a" and same_id:
+    original = aurora.allocate_vessel
+    def allocate(repo, task, **kwargs):
+        park()
+        return original(repo, task, **kwargs)
+    aurora.allocate_vessel = allocate
+elif name == "a":
+    original = aurora.write_json
+    def write_json(path, value):
+        if path == repo / ".aurora" / "tasks.json":
+            park()
+        return original(path, value)
+    aurora.write_json = write_json
+else:
+    original = aurora.filelock.open_locked
+    def open_locked(path, blocking=True):
+        if path.name == "tasks-index.lock":
+            try:
+                handle = original(path, blocking=False)
+            except aurora.filelock.LockBusy:
+                (repo / "b-blocked").touch()
+            else:
+                aurora.filelock.release(handle)
+        return original(path, blocking=blocking)
+    aurora.filelock.open_locked = open_locked
+sys.argv = ["aurora", "--repo", str(repo), "intake", "--no-chain", "--file", name + ".json"]
+sys.exit(aurora.main())
+"""
+    def start(name):
+        return subprocess.Popen(
+            [sys.executable, "-B", "-c", child, str(aurora_script.resolve().parent),
+             str(repo.resolve()), name, "same" if same_id else "different"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env={**os.environ, "AURORA_CREW_HOME": str(repo / "crew")},
+        )
+
+    def wait_for(marker, process):
+        deadline = time.monotonic() + 5
+        while not marker.exists() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    first, second = start("a"), None
+    try:
+        wait_for(repo / "a-ready", first)
+        if not (repo / "a-ready").exists():
+            return False
+        second = start("b")
+        wait_for(repo / "b-blocked", second)
+        (repo / "a-release").touch()
+        first.communicate(timeout=10)
+        _, second_error = second.communicate(timeout=10)
+    finally:
+        for process in (first, second):
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.communicate()
+    store = repo / ".aurora"
+    paths = (store / "tasks").glob("*/task.json")
+    leaves = [json.loads(path.read_text(encoding="utf-8")) for path in paths]
+    index = json.loads((store / "tasks.json").read_text(encoding="utf-8"))["tasks"]
+    def declarations(cards):
+        return {card["id"]: (card["name"], card["implement_command"]) for card in cards}
+    expected = {"a": ("a", "echo a")}
+    if not same_id:
+        expected["b"] = ("b", "echo b")
+    return ((repo / "b-blocked").exists() and first.returncode == 0
+            and second.returncode == (1 if same_id else 0)
+            and ("已在库" in second_error if same_id else not second_error)
+            and declarations(index) == declarations(leaves) == expected)
+
+
 def _sparse_worktree_probe(root):
     """B4 稀疏检出的机械探针（2026-11-27 晚加）。
 
@@ -6886,6 +6977,14 @@ def main():
         "intake --dry-run 重复预览不写任务与船名分配池",
         all(preview.returncode == 0 and "DRY 收 乙" in preview.stdout for preview in previews)
         and before_dry == after_dry,
+    )
+    total += 1; passed += test(
+        "并发收同一任务 ID 只收首张，拒收方不覆盖叶卡或索引",
+        _intake_index_race_probe(repo / "intake-same-id", card_base, same_id=True),
+    )
+    total += 1; passed += test(
+        "并发收不同任务 ID 时两张卡都出现在叶卡和索引",
+        _intake_index_race_probe(repo / "intake-different-ids", card_base, same_id=False),
     )
 
     # id 撞了不覆盖：pending 才谈得上 --force，跑过的卡连 --force 也不许替
